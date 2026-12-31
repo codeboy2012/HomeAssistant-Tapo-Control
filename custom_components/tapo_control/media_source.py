@@ -55,6 +55,58 @@ import json
 import os
 from urllib.parse import urlencode, urlparse, parse_qsl
 
+# Clip event types reported by the camera detection list (alarm_type).
+EVENT_TYPE_NAMES = {
+    1: "Timed",
+    2: "Motion",
+    6: "Person",
+    8: "Vehicle",
+    9: "Pet",
+}
+
+
+def eventTypeName(alarm_type) -> str:
+    try:
+        code = int(alarm_type)
+    except (TypeError, ValueError):
+        return "Event"
+    return EVENT_TYPE_NAMES.get(code, f"Event {code}")
+
+
+async def getDetectionEvents(hass, tapoController, startTime, endTime):
+    """Return detection events (with alarm_type) for a time range."""
+    events = []
+    seenStarts = set()
+    startIndex = 0
+    while True:
+        response = await hass.async_add_executor_job(
+            tapoController.executeFunction,
+            "searchDetectionList",
+            {
+                "playback": {
+                    "search_detection_list": {
+                        "start_index": startIndex,
+                        "end_index": startIndex + 999,
+                        "channel": 0,
+                        "start_time": startTime,
+                        "end_time": endTime,
+                    }
+                }
+            },
+        )
+        page = response.get("playback", {}).get("search_detection_list", [])
+        if not page:
+            break
+        events.extend(page)
+        if len(page) < 1000:
+            break
+        pageStarts = {int(event["start_time"]) for event in page if "start_time" in event}
+        if not pageStarts.difference(seenStarts):
+            break
+        seenStarts.update(pageStarts)
+        startIndex += len(page)
+    return events
+
 
 class TapoMediaView(HomeAssistantView):
     """Serve recordings and thumbnails directly from their configured storage."""
@@ -478,7 +530,26 @@ class TapoMediaSource(MediaSource):
         cached_only = self._any_download_active(device)
         downloaded = self._get_downloaded_recordings_for_device(device, date_key=date)
 
-        def _add_clip(target: dict, start_ts: int, end_ts: int):
+        events = []
+
+        def _clip_type_label(start_ts: int, end_ts: int, video_type=None) -> str:
+            # video_type 1 = timed/continuous block, 2 = detection clip.
+            if video_type == 1:
+                return "Timed"
+            types = set()
+            for event in events:
+                try:
+                    alarm_type = int(event["alarm_type"])
+                    event_start = int(event["start_time"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if start_ts <= event_start < end_ts:
+                    types.add(alarm_type)
+            if not types:
+                return "Event" if video_type == 2 else "Timed"
+            return "+".join(eventTypeName(code) for code in sorted(types))
+
+        def _add_clip(target: dict, start_ts: int, end_ts: int, video_type=None):
             start_local = dt.as_local(
                 dt.utc_from_timestamp(start_ts - device["timezoneOffset"])
             )
@@ -487,14 +558,15 @@ class TapoMediaSource(MediaSource):
             )
             file_name = getFileName(start_ts, end_ts, childID=childID)
             ready_marker = "✓" if file_name in device["downloadedStreams"] else ""
+            label = _clip_type_label(start_ts, end_ts, video_type)
             target[(start_ts, end_ts)] = {
-                "name": f"{ready_marker}{start_local.strftime('%H:%M:%S')}-{end_local.strftime('%H:%M:%S')}",
+                "name": f"{ready_marker}{start_local.strftime('%H:%M:%S')}-{end_local.strftime('%H:%M:%S')} {label}",
                 "startDate": start_ts,
                 "endDate": end_ts,
             }
 
-        # Collect clips keyed by (start, end) to merge camera data with cached items.
-        clips: dict[tuple[int, int], dict] = {}
+        # Collect raw clips first so the event lookup covers exactly their range.
+        raw_clips: list[tuple[int, int, object]] = []
 
         if cached_only:
             LOGGER.debug(
@@ -532,15 +604,38 @@ class TapoMediaSource(MediaSource):
             )
             for searchResult in recordingsForDay:
                 for key in searchResult:
-                    _add_clip(
-                        clips,
-                        searchResult[key]["startTime"],
-                        searchResult[key]["endTime"],
+                    raw_clips.append(
+                        (
+                            int(searchResult[key]["startTime"]),
+                            int(searchResult[key]["endTime"]),
+                            searchResult[key].get("vedio_type"),
+                        )
                     )
 
         # Merge in cached clips
         for item in downloaded:
-            _add_clip(clips, item["startDate"], item["endDate"])
+            raw_clips.append((int(item["startDate"]), int(item["endDate"]), None))
+
+        if raw_clips:
+            range_start = min(start for start, _, _ in raw_clips)
+            range_end = max(end for _, end, _ in raw_clips)
+            try:
+                events = await getDetectionEvents(
+                    self.hass, tapoController, range_start, range_end + 1
+                )
+            except Exception as err:
+                LOGGER.warning(
+                    "Unable to fetch event types for %s on %s: %s",
+                    device["name"],
+                    date,
+                    err,
+                )
+                events = []
+
+        # Collect clips keyed by (start, end) to merge camera data with cached items.
+        clips: dict[tuple[int, int], dict] = {}
+        for start_ts, end_ts, video_type in raw_clips:
+            _add_clip(clips, start_ts, end_ts, video_type)
 
         videoNames = sorted(
             clips.values(),
