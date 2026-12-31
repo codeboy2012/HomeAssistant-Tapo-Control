@@ -358,3 +358,27 @@ async def async_setup_entry(
         async_add_entities(switches)
     else:
         LOGGER.debug("No switch entities available.")
+
+
+def _rawBlock(camData, method: str):
+    """Return the first non-empty response of a raw camera config block."""
+    if not isinstance(camData, dict):
+        return None
+    raw = camData.get("raw")
+    if not isinstance(raw, dict):
+        return None
+    value = raw.get(method)
+    if isinstance(value, list):
+        if len(value) == 0:
+            return None
+        value = value[0]
+    if not value:
+        return None
+    return value
+
+
+from .switch_core_1 import *  # noqa: E402,F401,F403
+from .switch_core_2 import *  # noqa: E402,F401,F403
+from .switch_core_3 import *  # noqa: E402,F401,F403
+from .switch_core_4 import *  # noqa: E402,F401,F403
+from .switch_extra import *  # noqa: E402,F401,F403
