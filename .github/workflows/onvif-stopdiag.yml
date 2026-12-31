@@ -1,0 +1,118 @@
+name: ONVIF stop diag
+on:
+  push:
+    paths:
+      - .github/workflows/onvif-stopdiag.yml
+permissions:
+  contents: write
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Patch and check
+        run: |
+          python3 - <<'PY'
+          """Record ONVIF stop outcome to config file and report it at next start."""
+          import pathlib
+
+          u = pathlib.Path("custom_components/tapo_control/utils.py")
+          s = u.read_text()
+          old = r"""    entry_data["unloading"] = True
+              if (task := entry_data.pop("onvifSetupTask", None)) and not task.done():
+                  task.cancel()
+                  await asyncio.gather(task, return_exceptions=True)
+
+              events = entry_data.get("events")
+              device = entry_data.get("eventsDevice")
+              entry_data.update(
+                  events=False, eventsDevice=False, onvifManagement=False, eventsSetup=False
+              )
+              if events:
+                  for attempt in range(2):
+                      try:
+                          async with asyncio.timeout(5):
+                              await events.async_stop()
+                          break
+                      except (TimeoutError, ClientError, ONVIFError, Fault, TransportError) as err:
+                          LOGGER.debug(
+                              "Error stopping the ONVIF subscription (attempt %s): %s",
+                              attempt + 1,
+                              type(err).__name__,
+                          )
+              if device:
+                  await device.close()"""
+          new = r"""    import json as _json
+              import time as _time
+
+              _rec = {"name": entry_data.get("name"), "t0": _time.time(), "attempts": []}
+              entry_data["unloading"] = True
+              if (task := entry_data.pop("onvifSetupTask", None)) and not task.done():
+                  task.cancel()
+                  await asyncio.gather(task, return_exceptions=True)
+
+              events = entry_data.get("events")
+              device = entry_data.get("eventsDevice")
+              entry_data.update(
+                  events=False, eventsDevice=False, onvifManagement=False, eventsSetup=False
+              )
+              if events:
+                  for attempt in range(2):
+                      try:
+                          async with asyncio.timeout(5):
+                              await events.async_stop()
+                          _rec["attempts"].append(
+                              [attempt + 1, "ok", round(_time.time() - _rec["t0"], 2)]
+                          )
+                          break
+                      except (TimeoutError, ClientError, ONVIFError, Fault, TransportError) as err:
+                          _rec["attempts"].append(
+                              [attempt + 1, type(err).__name__, round(_time.time() - _rec["t0"], 2)]
+                          )
+                          LOGGER.debug(
+                              "Error stopping the ONVIF subscription (attempt %s): %s",
+                              attempt + 1,
+                              type(err).__name__,
+                          )
+              _rec["had_events"] = bool(events)
+              _rec["had_device"] = bool(device)
+              if device:
+                  await device.close()
+              _rec["t1"] = _time.time()
+              try:
+                  with open("/config/.tapo_onvif_stop.json", "a") as _f:
+                      _f.write(_json.dumps(_rec) + "\n")
+              except Exception:
+                  pass"""
+          assert s.count(old) == 1, "utils stop"
+          u.write_text(s.replace(old, new))
+
+          o = pathlib.Path("custom_components/tapo_control/onvif_events.py")
+          s = o.read_text()
+          old = r"""    async def async_start(self, try_pullpoint: bool, try_webhook: bool) -> bool:
+                  result = await super().async_start(try_pullpoint, try_webhook)
+                  LOGGER.warning(
+          """
+          new = r"""    async def async_start(self, try_pullpoint: bool, try_webhook: bool) -> bool:
+                  result = await super().async_start(try_pullpoint, try_webhook)
+                  try:
+                      with open("/config/.tapo_onvif_stop.json") as _f:
+                          _lines = _f.read().splitlines()
+                      if _lines:
+                          LOGGER.warning("ONVIF diag previous stop: %s", _lines[-1][:300])
+                  except Exception:
+                      pass
+                  LOGGER.warning(
+          """
+          assert s.count(old) == 1, "events start"
+          o.write_text(s.replace(old, new))
+          print("patched")
+          PY
+          python3 -m py_compile custom_components/tapo_control/utils.py custom_components/tapo_control/onvif_events.py
+      - name: Commit and push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add custom_components/tapo_control/utils.py custom_components/tapo_control/onvif_events.py
+          git commit -m "Record ONVIF stop result for next startup diagnostics"
+          git push
