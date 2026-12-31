@@ -1,0 +1,342 @@
+name: ONVIF startup pullpoint restart
+on:
+  push:
+    paths:
+      - .github/workflows/onvif-final.yml
+permissions:
+  contents: write
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Patch and check
+        run: |
+          python3 - <<'PY'
+          """Restart the PullPoint subscription fast when the first pull after startup fails."""
+          import pathlib
+
+          u = pathlib.Path("custom_components/tapo_control/utils.py")
+          s = u.read_text()
+          old = r'''    import json as _json
+              import time as _time
+
+              _rec = {"name": entry_data.get("name"), "t0": _time.time(), "attempts": []}
+              entry_data["unloading"] = True
+              if (task := entry_data.pop("onvifSetupTask", None)) and not task.done():
+                  task.cancel()
+                  await asyncio.gather(task, return_exceptions=True)
+
+              events = entry_data.get("events")
+              device = entry_data.get("eventsDevice")
+              entry_data.update(
+                  events=False, eventsDevice=False, onvifManagement=False, eventsSetup=False
+              )
+              if events:
+                  for attempt in range(2):
+                      try:
+                          async with asyncio.timeout(5):
+                              await events.async_stop()
+                          _rec["attempts"].append(
+                              [attempt + 1, "ok", round(_time.time() - _rec["t0"], 2)]
+                          )
+                          break
+                      except (TimeoutError, ClientError, ONVIFError, Fault, TransportError) as err:
+                          _rec["attempts"].append(
+                              [attempt + 1, type(err).__name__, round(_time.time() - _rec["t0"], 2)]
+                          )
+                          LOGGER.debug(
+                              "Error stopping the ONVIF subscription (attempt %s): %s",
+                              attempt + 1,
+                              type(err).__name__,
+                          )
+              _rec["had_events"] = bool(events)
+              _rec["had_device"] = bool(device)
+              if device:
+                  await device.close()
+              _rec["t1"] = _time.time()
+              try:
+                  with open("/config/.tapo_onvif_stop.json", "a") as _f:
+                      _f.write(_json.dumps(_rec) + "\n")
+              except Exception:
+                  pass'''
+          new = r'''    entry_data["unloading"] = True
+              if (task := entry_data.pop("onvifSetupTask", None)) and not task.done():
+                  task.cancel()
+                  await asyncio.gather(task, return_exceptions=True)
+
+              events = entry_data.get("events")
+              device = entry_data.get("eventsDevice")
+              entry_data.update(
+                  events=False, eventsDevice=False, onvifManagement=False, eventsSetup=False
+              )
+              if events:
+                  for attempt in range(2):
+                      try:
+                          async with asyncio.timeout(5):
+                              await events.async_stop()
+                          break
+                      except (TimeoutError, ClientError, ONVIFError, Fault, TransportError) as err:
+                          LOGGER.debug(
+                              "Error stopping the ONVIF subscription (attempt %s): %s",
+                              attempt + 1,
+                              type(err).__name__,
+                          )
+              if device:
+                  await device.close()'''
+          assert s.count(old) == 1, "utils stopdiag block"
+          u.write_text(s.replace(old, new))
+
+          o = pathlib.Path("custom_components/tapo_control/onvif_events.py")
+          s = o.read_text()
+
+          old = "from types import SimpleNamespace\n"
+          new = "from time import monotonic\nfrom types import SimpleNamespace\n"
+          assert s.count(old) == 1, "import"
+          s = s.replace(old, new)
+
+          start = s.index("class TapoOnvifCamera(ONVIFCamera):")
+          end_marker = "        return async_call\n\n\nclass TapoEventManager"
+          end = s.index(end_marker) + len("        return async_call\n")
+          camera = r'''class TapoOnvifCamera(ONVIFCamera):
+              """Use a reachable PullPoint endpoint and observe the existing Core requests."""
+
+              pullpoint_result = None
+              _observed_pullpoint_service = None
+              _observed_subscription_service = None
+              _use_configured_pullpoint_port = False
+
+              async def create_subscription_service(self, port_type=None):
+                  # Renew and Unsubscribe only work on the subscription endpoint the
+                  # camera assigned (its own port). Keep that port; do not rewrite it.
+                  return await super().create_subscription_service(port_type)
+
+              async def create_pullpoint_service(self):
+                  if self._use_configured_pullpoint_port:
+                      self._rewrite_pullpoint_port()
+                  service = await super().create_pullpoint_service()
+                  if service is self._observed_pullpoint_service:
+                      return service
+                  pull_messages = self._with_pullpoint_port_fallback(
+                      service, "PullMessages", self.create_pullpoint_service
+                  )
+
+                  async def async_pull_messages(params):
+                      if params and "Timeout" in params:
+                          # Tapo cameras can hang an empty 60 s long poll and then stop
+                          # answering the subscription. A 20 s poll returns reliably.
+                          params = {**params, "Timeout": timedelta(seconds=20)}
+                      try:
+                          # A hung pull must end quickly so startup can renew the
+                          # subscription instead of waiting for the 90 s client timeout.
+                          async with asyncio.timeout(35):
+                              response = await pull_messages(params)
+                      except ServerDisconnectedError:
+                          # Some cameras close idle long polls. Core retries these normally.
+                          raise
+                      except (
+                          ClientError,
+                          TimeoutError,
+                          ONVIFError,
+                          Fault,
+                          TransportError,
+                          XMLParseError,
+                      ) as err:
+                          if self.pullpoint_result:
+                              error = type(err).__name__
+                              if isinstance(err, ClientConnectorError):
+                                  error += f" (port {err.port})"
+                              self.pullpoint_result(error)
+                          raise
+                      if self.pullpoint_result:
+                          self.pullpoint_result(
+                              None if response is not None else "empty_response"
+                          )
+                      return response
+
+                  service.PullMessages = async_pull_messages
+                  self._observed_pullpoint_service = service
+                  return service
+
+              def _rewrite_pullpoint_port(self) -> None:
+                  if xaddr := self.xaddrs.get(_PULLPOINT_XADDR):
+                      address = URL(xaddr)
+                      if address.host == self.host:
+                          self.xaddrs[_PULLPOINT_XADDR] = str(address.with_port(self.port))
+
+              def _with_pullpoint_port_fallback(self, service, operation, recreate):
+                  call = getattr(service, operation)
+
+                  async def async_call(params=None):
+                      nonlocal call
+                      try:
+                          return await call(params)
+                      except ClientConnectorError as err:
+                          if err.host != self.host or err.port == self.port:
+                              raise
+                          LOGGER.debug(
+                              "ONVIF %s failed to connect on port %s; retrying on port %s.",
+                              operation,
+                              err.port,
+                              self.port,
+                          )
+                          self._use_configured_pullpoint_port = True
+                          replacement = await recreate()
+                          if replacement is service:
+                              raise
+                          call = getattr(replacement, operation)
+                          return await call(params)
+
+                  return async_call
+          '''
+          s = s[:start] + camera + s[end:]
+
+          old = """    _confirmed_transport: str | None = None
+              _last_pullpoint_update: datetime | None = None
+          """
+          new = """    _confirmed_transport: str | None = None
+              _last_pullpoint_update: datetime | None = None
+              _pullpoint_started_at: float | None = None
+              _pullpoint_restarts = 0
+              _pullpoint_restart_task: asyncio.Task | None = None
+          """
+          assert s.count(old) == 1, "attrs"
+          s = s.replace(old, new)
+
+          old = """    @callback
+              def async_pullpoint_result(self, error: str | None) -> None:
+                  if self.transport != "pullpoint":
+                      return
+                  if error is None:
+                      self._async_confirm_response("pullpoint")
+                  elif self.transport_error != error:
+                      self.transport_error = error
+                      self._confirmed_transport = None
+                      self.async_callback_listeners()
+          """
+          new = """    @callback
+              def async_pullpoint_result(self, error: str | None) -> None:
+                  if self.transport != "pullpoint":
+                      return
+                  if error is None:
+                      self._async_confirm_response("pullpoint")
+                      return
+                  if self.transport_error != error:
+                      self.transport_error = error
+                      self._confirmed_transport = None
+                      self.async_callback_listeners()
+                  self._async_schedule_startup_pullpoint_restart()
+
+              @callback
+              def _async_schedule_startup_pullpoint_restart(self) -> None:
+                  \"\"\"Renew the subscription at once after a failed pull during startup.\"\"\"
+                  started_at = self._pullpoint_started_at
+                  if started_at is None or monotonic() - started_at > 300:
+                      return
+                  if self._pullpoint_restarts >= 3:
+                      return
+                  if self.pullpoint_manager.state is not PullPointManagerState.STARTED:
+                      return
+                  task = self._pullpoint_restart_task
+                  if task is not None and not task.done():
+                      return
+                  self._pullpoint_restart_task = self.hass.async_create_background_task(
+                      self._async_restart_pullpoint_after_startup_error(),
+                      f"Tapo ONVIF pullpoint restart for {self.name}",
+                  )
+
+              async def _async_restart_pullpoint_after_startup_error(self) -> None:
+                  \"\"\"Replace a subscription that ignores pulls right after startup.\"\"\"
+                  manager = self.pullpoint_manager
+                  if manager.state is not PullPointManagerState.STARTED:
+                      return
+                  self._pullpoint_restarts += 1
+                  old_manager = getattr(manager, "_pullpoint_manager", None)
+                  if old_manager is not None:
+                      try:
+                          async with asyncio.timeout(3):
+                              await old_manager.shutdown()
+                      except Exception as err:  # noqa: BLE001
+                          LOGGER.debug(
+                              "Could not stop old ONVIF subscription for %s: %s",
+                              self.name,
+                              type(err).__name__,
+                          )
+                  try:
+                      await manager._async_create_pullpoint_subscription()  # noqa: SLF001
+                  except Exception as err:  # noqa: BLE001
+                      LOGGER.debug(
+                          "Could not recreate ONVIF subscription for %s: %s",
+                          self.name,
+                          type(err).__name__,
+                      )
+                      return
+                  manager.async_schedule_pull_messages()
+          """
+          assert s.count(old) == 1, "pullpoint result"
+          s = s.replace(old, new)
+
+          old = """    async def async_start(self, try_pullpoint: bool, try_webhook: bool) -> bool:
+                  result = await super().async_start(try_pullpoint, try_webhook)
+                  try:
+                      with open("/config/.tapo_onvif_stop.json") as _f:
+                          _lines = _f.read().splitlines()
+                      if _lines:
+                          LOGGER.warning("ONVIF diag previous stop: %s", _lines[-1][:300])
+                  except Exception:
+                      pass
+                  LOGGER.warning(
+                      "ONVIF diag start %s: try pull=%s web=%s, state pull=%s web=%s -> %s",
+                      self.name,
+                      try_pullpoint,
+                      try_webhook,
+                      self.pullpoint_manager.state,
+                      self.webhook_manager.state,
+                      result,
+                  )
+                  return result
+
+              async def async_stop(self) -> None:
+                  LOGGER.warning(
+                      "ONVIF diag stop begin %s: pull=%s web=%s",
+                      self.name,
+                      self.pullpoint_manager.state,
+                      self.webhook_manager.state,
+                  )
+                  await super().async_stop()
+                  LOGGER.warning("ONVIF diag stop end %s", self.name)
+
+              @callback
+              def async_mark_events_stale(self) -> None:
+                  LOGGER.warning(
+                      "ONVIF diag subscription lost %s transport=%s",
+                      self.name,
+                      self.transport,
+                  )
+                  if self.transport == "webhook":
+          """
+          new = """    async def async_start(self, try_pullpoint: bool, try_webhook: bool) -> bool:
+                  result = await super().async_start(try_pullpoint, try_webhook)
+                  if self.pullpoint_manager.state is PullPointManagerState.STARTED:
+                      self._pullpoint_started_at = monotonic()
+                      self._pullpoint_restarts = 0
+                  return result
+
+              @callback
+              def async_mark_events_stale(self) -> None:
+                  if self.transport == "webhook":
+          """
+          assert s.count(old) == 1, "start/stop/mark"
+          s = s.replace(old, new)
+
+          o.write_text(s)
+          print("patched final")
+          PY
+          python3 -m py_compile custom_components/tapo_control/utils.py custom_components/tapo_control/onvif_events.py
+      - name: Commit and push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add custom_components/tapo_control/utils.py custom_components/tapo_control/onvif_events.py
+          git commit -m "Restart ONVIF pullpoint subscription fast after startup pull failure"
+          git push
