@@ -319,6 +319,13 @@ class TapoEventManager(EventManager):
 
     async def async_start(self, try_pullpoint: bool, try_webhook: bool) -> bool:
         result = await super().async_start(try_pullpoint, try_webhook)
+        try:
+            with open("/config/.tapo_onvif_stop.json") as _f:
+                _lines = _f.read().splitlines()
+            if _lines:
+                LOGGER.warning("ONVIF diag previous stop: %s", _lines[-1][:300])
+        except Exception:
+            pass
         LOGGER.warning(
             "ONVIF diag start %s: try pull=%s web=%s, state pull=%s web=%s -> %s",
             self.name,
