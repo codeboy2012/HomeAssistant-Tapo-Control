@@ -360,6 +360,1025 @@ async def async_setup_entry(
         LOGGER.debug("No switch entities available.")
 
 
+class TapoEnableMediaSyncSwitch(TapoSwitchEntity):
+    def __init__(
+        self,
+        entry: dict,
+        hass: HomeAssistant,
+        config_entry,
+        entry_storage: Store,
+        savedValue: bool,
+    ):
+        self._attr_extra_state_attributes = {}
+        TapoSwitchEntity.__init__(
+            self,
+            "Media Sync",
+            entry,
+            hass,
+            config_entry,
+            "mdi:sync",
+        )
+        self._entry_storage = entry_storage
+        self._attr_state = "on" if savedValue else "off"
+        entry[ENABLE_MEDIA_SYNC] = savedValue
+
+    async def async_turn_on(self) -> None:
+        await self._entry_storage.async_save({ENABLE_MEDIA_SYNC: True})
+        self._entry[ENABLE_MEDIA_SYNC] = True
+        self._attr_state = "on"
+        ts = datetime.datetime.utcnow().timestamp()
+        self._entry["lastMediaSyncActivity"] = ts
+        self._entry["lastMediaSyncStart"] = 0
+        self._entry["downloadProgress"] = "Starting"
+        await async_update_sync_sensors(
+            self._hass, self._config_entry.entry_id, self._entry
+        )
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_off(self) -> None:
+        await self._entry_storage.async_save({ENABLE_MEDIA_SYNC: False})
+        self._entry[ENABLE_MEDIA_SYNC] = False
+        self._attr_state = "off"
+        self._entry["downloadProgress"] = "Disabled"
+        self._entry["lastMediaSyncActivity"] = datetime.datetime.utcnow().timestamp()
+        await async_update_sync_sensors(
+            self._hass, self._config_entry.entry_id, self._entry
+        )
+        await self._coordinator.async_request_refresh()
+
+    def updateTapo(self, camData):
+        mediaSyncHours = self._config_entry.data.get(MEDIA_SYNC_HOURS)
+        self._attr_extra_state_attributes["sync_hours"] = mediaSyncHours
+        self._attr_extra_state_attributes["storage_path"] = getColdDirPathForEntry(
+            self._hass, self._config_entry.entry_id
+        )
+
+
+class TapoChimeRingtoneSwitch(TapoSwitchEntity):
+    def __init__(
+        self,
+        entry: dict,
+        hass: HomeAssistant,
+        config_entry,
+        macAddress: str,
+    ):
+        self.macAddress = macAddress
+        TapoSwitchEntity.__init__(
+            self,
+            f"{macAddress} - Chime Ringtone",
+            entry,
+            hass,
+            config_entry,
+            "mdi:bell-ring",
+        )
+
+    async def async_update(self) -> None:
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_on(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setChimeAlarmConfigure, self.macAddress, True
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "on"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_off(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setChimeAlarmConfigure, self.macAddress, False
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "off"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    def updateTapo(self, camData):
+        if (
+            not camData
+            or "chimeAlarmConfigurations" not in camData
+            or len(camData["chimeAlarmConfigurations"]) == 0
+            or self.macAddress not in camData["chimeAlarmConfigurations"]
+        ):
+            self._attr_state = STATE_UNAVAILABLE
+        else:
+            chimeData = camData["chimeAlarmConfigurations"][self.macAddress]
+            if "on_off" not in chimeData:
+                self._attr_is_on = False
+            else:
+                self._attr_is_on = chimeData["on_off"] == 1
+            self._attr_state = "on" if self._attr_is_on else "off"
+
+
+class TapoDualLinkageTargetSwitch(TapoSwitchEntity):
+    def __init__(
+        self, entry: dict, hass: HomeAssistant, config_entry, target_type: str
+    ):
+        self.target_type = target_type
+        target_label = target_type[:1].upper() + target_type[1:]
+        TapoSwitchEntity.__init__(
+            self,
+            f"Smart Dual Track - {target_label}",
+            entry,
+            hass,
+            config_entry,
+        )
+
+    async def async_update(self) -> None:
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_on(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setLinkageTargetSetting,
+            f"{self.target_type}_enabled",
+            True,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "on"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_off(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setLinkageTargetSetting,
+            f"{self.target_type}_enabled",
+            False,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "off"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    def updateTapo(self, camData):
+        if (
+            not camData
+            or "dualLinkageTargetSetting" not in camData
+            or f"{self.target_type}_enabled" not in camData["dualLinkageTargetSetting"]
+        ):
+            self._attr_state = STATE_UNAVAILABLE
+        else:
+            self._attr_is_on = (
+                camData["dualLinkageTargetSetting"][f"{self.target_type}_enabled"]
+                == "on"
+            )
+            self._attr_state = "on" if self._attr_is_on else "off"
+
+
+class TapoHDRSwitch(TapoSwitchEntity):
+    def __init__(self, entry: dict, hass: HomeAssistant, config_entry):
+        TapoSwitchEntity.__init__(
+            self,
+            "HDR",
+            entry,
+            hass,
+            config_entry,
+            "mdi:hdr",
+        )
+
+    async def async_update(self) -> None:
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_on(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setHDR,
+            True,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "on"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_off(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setHDR,
+            False,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "off"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    def updateTapo(self, camData):
+        if (
+            not camData
+            or "videoQualities" not in camData
+            or "video" not in camData["videoQualities"]
+            or "main" not in camData["videoQualities"]["video"]
+            or "hdr" not in camData["videoQualities"]["video"]["main"]
+        ):
+            self._attr_state = STATE_UNAVAILABLE
+        else:
+            self._attr_is_on = camData["videoQualities"]["video"]["main"]["hdr"] == "1"
+            self._attr_state = "on" if self._attr_is_on else "off"
+
+
+class TapoRecordingPlanSwitch(TapoSwitchEntity):
+    def __init__(self, entry: dict, hass: HomeAssistant, config_entry):
+        TapoSwitchEntity.__init__(
+            self,
+            "Record to SD Card",
+            entry,
+            hass,
+            config_entry,
+            "mdi:record-rec",
+        )
+
+    async def async_update(self) -> None:
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_on(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setRecordPlan,
+            True,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "on"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_off(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setRecordPlan,
+            False,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "off"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    def updateTapo(self, camData):
+        if not camData or "enabled" not in camData["recordPlan"]:
+            self._attr_state = STATE_UNAVAILABLE
+        else:
+            self._attr_is_on = camData["recordPlan"]["enabled"] == "on"
+            self._attr_state = "on" if self._attr_is_on else "off"
+
+
+class TapoMicrophoneMuteSwitch(TapoSwitchEntity):
+    def __init__(self, entry: dict, hass: HomeAssistant, config_entry):
+        TapoSwitchEntity.__init__(
+            self,
+            "Microphone - Mute",
+            entry,
+            hass,
+            config_entry,
+            "mdi:microphone-off",
+        )
+
+    async def async_update(self) -> None:
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_on(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setMicrophone,
+            None,
+            True,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "on"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_off(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setMicrophone,
+            None,
+            False,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "off"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    def updateTapo(self, camData):
+        if not camData or "microphoneMute" not in camData:
+            self._attr_state = STATE_UNAVAILABLE
+        else:
+            self._attr_is_on = camData["microphoneMute"] == "on"
+            self._attr_state = "on" if self._attr_is_on else "off"
+
+
+class TapoMicrophoneNoiseCancellationSwitch(TapoSwitchEntity):
+    def __init__(self, entry: dict, hass: HomeAssistant, config_entry):
+        TapoSwitchEntity.__init__(
+            self,
+            "Microphone - Noise Cancellation",
+            entry,
+            hass,
+            config_entry,
+            "mdi:microphone-settings",
+        )
+
+    async def async_update(self) -> None:
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_on(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setMicrophone, None, None, True
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "on"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_off(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setMicrophone,
+            None,
+            None,
+            False,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "off"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    def updateTapo(self, camData):
+        if not camData or "microphoneNoiseCancelling" not in camData:
+            self._attr_state = STATE_UNAVAILABLE
+        else:
+            self._attr_is_on = camData["microphoneNoiseCancelling"] == "on"
+            self._attr_state = "on" if self._attr_is_on else "off"
+
+
+class TapoNotificationsSwitch(TapoSwitchEntity):
+    def __init__(self, entry: dict, hass: HomeAssistant, config_entry):
+        TapoSwitchEntity.__init__(
+            self,
+            "Notifications",
+            entry,
+            hass,
+            config_entry,
+            "mdi:bell",
+        )
+
+    async def async_update(self) -> None:
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_on(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setNotificationsEnabled,
+            True,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "on"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_off(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setNotificationsEnabled,
+            False,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "off"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    def updateTapo(self, camData):
+        if not camData:
+            self._attr_state = STATE_UNAVAILABLE
+        else:
+            self._attr_is_on = camData["notifications"] == "on"
+            self._attr_state = "on" if self._attr_is_on else "off"
+
+
+class TapoAutoUpgradeSwitch(TapoSwitchEntity):
+    def __init__(self, entry: dict, hass: HomeAssistant, config_entry):
+        TapoSwitchEntity.__init__(
+            self,
+            "Automatically Upgrade Firmware",
+            entry,
+            hass,
+            config_entry,
+            "mdi:cloud-download",
+        )
+
+    async def async_update(self) -> None:
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_on(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setFirmwareAutoUpgradeConfig,
+            True,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "on"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_off(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setFirmwareAutoUpgradeConfig,
+            False,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "off"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    def updateTapo(self, camData):
+        if not camData:
+            self._attr_state = STATE_UNAVAILABLE
+        else:
+            self._attr_is_on = camData["autoUpgradeEnabled"] == "on"
+            self._attr_state = "on" if self._attr_is_on else "off"
+
+
+class TapoAutomaticRebootSwitch(TapoSwitchEntity):
+    def __init__(self, entry: dict, hass: HomeAssistant, config_entry):
+        TapoSwitchEntity.__init__(
+            self,
+            "Automatic Reboot",
+            entry,
+            hass,
+            config_entry,
+            "mdi:restart-alert",
+        )
+
+    async def async_update(self) -> None:
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_on(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setReboot,
+            True,
+            None,
+            None,
+            30,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "on"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_off(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setReboot,
+            False,
+            None,
+            None,
+            30,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "off"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    def updateTapo(self, camData):
+        if (
+            not camData
+            or "rebootEnabled" not in camData
+            or camData["rebootEnabled"] is None
+        ):
+            self._attr_state = STATE_UNAVAILABLE
+        else:
+            self._attr_is_on = camData["rebootEnabled"] == "on"
+            self._attr_state = "on" if self._attr_is_on else "off"
+
+
+class TapoRichNotificationsSwitch(TapoSwitchEntity):
+    def __init__(self, entry: dict, hass: HomeAssistant, config_entry):
+        TapoSwitchEntity.__init__(
+            self,
+            "Rich Notifications",
+            entry,
+            hass,
+            config_entry,
+            "mdi:bell",
+        )
+
+    async def async_update(self) -> None:
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_on(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setNotificationsEnabled,
+            None,
+            True,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "on"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_off(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setNotificationsEnabled,
+            None,
+            False,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "off"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    def updateTapo(self, camData):
+        if not camData:
+            self._attr_state = STATE_UNAVAILABLE
+        else:
+            self._attr_is_on = camData["rich_notifications"] == "on"
+            self._attr_state = "on" if self._attr_is_on else "off"
+
+
+class TapoAlarmEventTypeSwitch(TapoSwitchEntity):
+    def __init__(self, entry: dict, hass: HomeAssistant, config_entry, eventType: str):
+        self.eventType = eventType
+        TapoSwitchEntity.__init__(
+            self,
+            f"Trigger alarm on {eventType}",
+            entry,
+            hass,
+            config_entry,
+            "mdi:exclamation",
+        )
+
+    async def async_update(self) -> None:
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_on(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setAlertEventType,
+            self.eventType,
+            True,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "on"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_off(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setAlertEventType,
+            self.eventType,
+            False,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "off"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    def updateTapo(self, camData):
+        if not camData:
+            self._attr_state = STATE_UNAVAILABLE
+        else:
+            if "alert_event_types" in camData and camData["alert_event_types"]:
+                for alertEventType in camData["alert_event_types"]:
+                    if alertEventType["name"] == self.eventType:
+                        self._attr_is_on = alertEventType["enabled"] == "on"
+            self._attr_state = "on" if self._attr_is_on else "off"
+
+
+class TapoLensDistortionCorrectionSwitch(TapoSwitchEntity):
+    def __init__(
+        self,
+        entry: dict,
+        hass: HomeAssistant,
+        config_entry,
+        specific_name=None,
+        chn_id=None,
+    ):
+        self.chn_id = chn_id
+        self.read_chn_id = str(chn_id) if chn_id else "1"
+        TapoSwitchEntity.__init__(
+            self,
+            f"Lens Distortion Correction{" - " + specific_name if specific_name else ""}",
+            entry,
+            hass,
+            config_entry,
+            "mdi:google-lens",
+        )
+
+    async def async_update(self) -> None:
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_on(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setLensDistortionCorrection,
+            True,
+            [self.chn_id] if self.chn_id else None,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "on"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_off(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setLensDistortionCorrection,
+            False,
+            [self.chn_id] if self.chn_id else None,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "off"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    def updateTapo(self, camData):
+        if not camData:
+            self._attr_state = STATE_UNAVAILABLE
+        else:
+            ldc_value = camData["lens_distrotion_correction"]
+            if isinstance(ldc_value, dict):
+                ldc_value = ldc_value.get(self.read_chn_id)
+            self._attr_is_on = ldc_value == "on"
+            self._attr_state = "on" if self._attr_is_on else "off"
+
+
+class TapoPrivacySwitch(TapoSwitchEntity):
+    def __init__(self, entry: dict, hass: HomeAssistant, config_entry):
+        TapoSwitchEntity.__init__(self, "Privacy", entry, hass, config_entry)
+
+    async def async_update(self) -> None:
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_on(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setPrivacyMode,
+            True,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "on"
+        self.async_write_ha_state()
+        await async_force_entry_refresh(self._hass, self._entry)
+
+    async def async_turn_off(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setPrivacyMode,
+            False,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "off"
+        self.async_write_ha_state()
+        await async_force_entry_refresh(self._hass, self._entry)
+
+    def updateTapo(self, camData):
+        if not camData:
+            self._attr_state = STATE_UNAVAILABLE
+        else:
+            self._attr_is_on = camData["privacy_mode"] == "on"
+            self._attr_state = "on" if self._attr_is_on else "off"
+        LOGGER.debug("Updating TapoPrivacySwitch to: " + str(self._attr_state))
+
+    @property
+    def icon(self) -> str:
+        if self.is_on:
+            return "mdi:eye-off-outline"
+        else:
+            return "mdi:eye-outline"
+
+    @property
+    def entity_category(self):
+        return None
+
+
+class TapoSmartTrackSwitch(TapoSwitchEntity):
+    def __init__(
+        self, entry: dict, hass: HomeAssistant, config_entry, typeOfSmartTrack: str
+    ):
+        self.typeOfSmartTrack = typeOfSmartTrack
+
+        entityName = typeOfSmartTrack
+        if entityName.endswith("_enabled"):
+            entityName = entityName[:-8]  # Remove "_enabled"
+        entityName = entityName.capitalize()
+        TapoSwitchEntity.__init__(
+            self,
+            "Smart Track - " + entityName,
+            entry,
+            hass,
+            config_entry,
+            "mdi:eye-lock",
+        )
+
+    async def async_update(self) -> None:
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_on(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setSmartTrackConfig,
+            self.typeOfSmartTrack,
+            True,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "on"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_off(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setSmartTrackConfig,
+            self.typeOfSmartTrack,
+            False,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "off"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    def updateTapo(self, camData):
+        if not camData:
+            self._attr_state = STATE_UNAVAILABLE
+        else:
+            self._attr_is_on = (
+                camData["smart_track_config"][self.typeOfSmartTrack] == "on"
+            )
+            self._attr_state = "on" if self._attr_is_on else "off"
+
+
+class TapoCoverSwitch(TapoSwitchEntity):
+    def __init__(self, entry: dict, hass: HomeAssistant, config_entry):
+        TapoSwitchEntity.__init__(
+            self, "Privacy Zones", entry, hass, config_entry, "mdi:eye-lock"
+        )
+
+    async def async_update(self) -> None:
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_on(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setCoverConfig,
+            True,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "on"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_off(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setCoverConfig,
+            False,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "off"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    def updateTapo(self, camData):
+        if not camData:
+            self._attr_state = STATE_UNAVAILABLE
+        else:
+            self._attr_is_on = camData["cover_config"]["enabled"] == "on"
+            self._attr_state = "on" if self._attr_is_on else "off"
+
+
+class TapoDiagnoseModeSwitch(TapoSwitchEntity):
+    def __init__(self, entry: dict, hass: HomeAssistant, config_entry):
+        TapoSwitchEntity.__init__(
+            self, "Diagnose Mode", entry, hass, config_entry, "mdi:tools"
+        )
+
+    async def async_update(self) -> None:
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_on(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setDiagnoseMode,
+            True,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "on"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_off(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setDiagnoseMode,
+            False,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "off"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    def updateTapo(self, camData):
+        if not camData:
+            self._attr_state = STATE_UNAVAILABLE
+        else:
+            self._attr_is_on = camData["diagnose_mode"]["diagnose_mode"] == "on"
+            self._attr_state = "on" if self._attr_is_on else "off"
+
+
+class TapoRecordAudioSwitch(TapoSwitchEntity):
+    def __init__(self, entry: dict, hass: HomeAssistant, config_entry):
+        TapoSwitchEntity.__init__(
+            self, "Record Audio", entry, hass, config_entry, "mdi:microphone"
+        )
+
+    async def async_update(self) -> None:
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_on(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setRecordAudio,
+            True,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "on"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_off(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setRecordAudio,
+            False,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "off"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    def updateTapo(self, camData):
+        if not camData:
+            self._attr_state = STATE_UNAVAILABLE
+        else:
+            self._attr_is_on = camData["record_audio"]
+            self._attr_state = "on" if self._attr_is_on else "off"
+
+
+class TapoIndicatorLedSwitch(TapoSwitchEntity):
+    def __init__(self, entry: dict, hass: HomeAssistant, config_entry):
+        TapoSwitchEntity.__init__(
+            self, "Indicator LED", entry, hass, config_entry, "mdi:car-light-high"
+        )
+
+    async def async_update(self) -> None:
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_on(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setLEDEnabled,
+            True,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "on"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_off(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setLEDEnabled,
+            False,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "off"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    def updateTapo(self, camData):
+        if not camData:
+            self._attr_state = STATE_UNAVAILABLE
+        else:
+            self._attr_is_on = camData["led"] == "on"
+            self._attr_state = "on" if self._attr_is_on else "off"
+
+
+class TapoFlipSwitch(TapoSwitchEntity):
+    def __init__(
+        self,
+        entry: dict,
+        hass: HomeAssistant,
+        config_entry,
+        specific_name=None,
+        chn_id=None,
+    ):
+        self.chn_id = chn_id
+        self.read_chn_id = str(chn_id) if chn_id else "1"
+        TapoSwitchEntity.__init__(
+            self,
+            f"Flip{" - " + specific_name if specific_name else ""}",
+            entry,
+            hass,
+            config_entry,
+            "mdi:flip-vertical",
+        )
+
+    async def async_update(self) -> None:
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_on(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setImageFlipVertical,
+            True,
+            [self.chn_id] if self.chn_id else None,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "on"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_off(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setImageFlipVertical,
+            False,
+            [self.chn_id] if self.chn_id else None,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "off"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    def updateTapo(self, camData):
+        if not camData:
+            self._attr_state = STATE_UNAVAILABLE
+        else:
+            flip_value = camData["flip"]
+            if isinstance(flip_value, dict):
+                flip_value = flip_value.get(self.read_chn_id)
+            self._attr_is_on = flip_value == "on"
+            self._attr_state = "on" if self._attr_is_on else "off"
+
+
+class TapoAutoTrackSwitch(TapoSwitchEntity):
+    def __init__(self, entry: dict, hass: HomeAssistant, config_entry):
+        TapoSwitchEntity.__init__(
+            self, "Auto Track", entry, hass, config_entry, "mdi:radar"
+        )
+
+    async def async_update(self) -> None:
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_on(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setAutoTrackTarget,
+            True,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "on"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_off(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setAutoTrackTarget,
+            False,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_state = "off"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    def updateTapo(self, camData):
+        if not camData:
+            self._attr_state = STATE_UNAVAILABLE
+        else:
+            self._attr_is_on = camData["auto_track"] == "on"
+            self._attr_state = "on" if self._attr_is_on else "off"
+
+
+class TapoPatrolModeSwitch(TapoSwitchEntity):
+    def __init__(self, entry: dict, hass: HomeAssistant, config_entry):
+        TapoSwitchEntity.__init__(
+            self,
+            "Preset Patrol Mode",
+            entry,
+            hass,
+            config_entry,
+            "mdi:map-marker-path",
+        )
+
+    async def async_update(self) -> None:
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_on(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setPatrolStatus,
+            True,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_is_on = True
+            self._attr_state = "on"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_off(self) -> None:
+        result = await self._hass.async_add_executor_job(
+            self._controller.setPatrolStatus,
+            False,
+        )
+        if "error_code" not in result or result["error_code"] == 0:
+            self._attr_is_on = False
+            self._attr_state = "off"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    def updateTapo(self, camData):
+        if (
+            not camData
+            or camData.get("privacy_mode") == "on"
+            or camData.get("patrol_status") is None
+        ):
+            self._attr_state = STATE_UNAVAILABLE
+        else:
+            self._attr_is_on = camData["patrol_status"] != "idle"
+            self._attr_state = "on" if self._attr_is_on else "off"
+
+    @property
+    def entity_category(self):
+        return None
+
+
 def _rawBlock(camData, method: str):
     """Return the first non-empty response of a raw camera config block."""
     if not isinstance(camData, dict):
@@ -377,8 +1396,94 @@ def _rawBlock(camData, method: str):
     return value
 
 
-from .switch_core_1 import *  # noqa: E402,F401,F403
-from .switch_core_2 import *  # noqa: E402,F401,F403
-from .switch_core_3 import *  # noqa: E402,F401,F403
-from .switch_core_4 import *  # noqa: E402,F401,F403
-from .switch_extra import *  # noqa: E402,F401,F403
+class TapoRawSettingSwitch(TapoSwitchEntity):
+    """Base switch for a boolean setting read from the raw camera config."""
+
+    _raw_method = ""
+    _setter = ""
+
+    def _extract(self, block):
+        raise NotImplementedError
+
+    async def async_update(self) -> None:
+        await self._coordinator.async_request_refresh()
+
+    async def _async_set_setting(self, enabled: bool) -> None:
+        result = await self._hass.async_add_executor_job(
+            getattr(self._controller, self._setter), enabled
+        )
+        if not isinstance(result, dict) or result.get("error_code", 0) == 0:
+            self._attr_is_on = enabled
+            self._attr_state = "on" if enabled else "off"
+        self.async_write_ha_state()
+        await self._coordinator.async_request_refresh()
+
+    async def async_turn_on(self) -> None:
+        await self._async_set_setting(True)
+
+    async def async_turn_off(self) -> None:
+        await self._async_set_setting(False)
+
+    def updateTapo(self, camData):
+        block = _rawBlock(camData, self._raw_method)
+        value = self._extract(block) if isinstance(block, dict) else None
+        if value is None:
+            self._attr_is_on = False
+            self._attr_state = STATE_UNAVAILABLE
+        else:
+            self._attr_is_on = value == "on"
+            self._attr_state = "on" if self._attr_is_on else "off"
+
+
+class TapoCircularRecordingSwitch(TapoRawSettingSwitch):
+    """Switch for loop recording (overwrite oldest recordings when SD card is full)."""
+
+    _raw_method = "getCircularRecordingConfig"
+    _setter = "setCircularRecordingConfig"
+
+    def __init__(self, entry: dict, hass: HomeAssistant, config_entry):
+        TapoSwitchEntity.__init__(
+            self, "Loop Recording", entry, hass, config_entry, "mdi:record-rec"
+        )
+
+    def _extract(self, block):
+        return block.get("harddisk_manage", {}).get("harddisk", {}).get("loop")
+
+
+class TapoMediaEncryptionSwitch(TapoRawSettingSwitch):
+    """Switch for camera media encryption."""
+
+    _raw_method = "getMediaEncrypt"
+    _setter = "setMediaEncrypt"
+
+    def __init__(self, entry: dict, hass: HomeAssistant, config_entry):
+        TapoSwitchEntity.__init__(
+            self, "Media Encryption", entry, hass, config_entry, "mdi:lock"
+        )
+
+    def _extract(self, block):
+        return block.get("cet", {}).get("media_encrypt", {}).get("enabled")
+
+
+class TapoLineCrossingDetectionSwitch(TapoRawSettingSwitch):
+    """Switch for line-crossing detection."""
+
+    _raw_method = "getLinecrossingDetectionConfig"
+    _setter = "setLinecrossingDetection"
+
+    def __init__(self, entry: dict, hass: HomeAssistant, config_entry):
+        TapoSwitchEntity.__init__(
+            self,
+            "Line-Crossing Detection",
+            entry,
+            hass,
+            config_entry,
+            "mdi:vector-polyline",
+        )
+
+    def _extract(self, block):
+        return (
+            block.get("linecrossing_detection", {})
+            .get("detection", {})
+            .get("enabled")
+        )
