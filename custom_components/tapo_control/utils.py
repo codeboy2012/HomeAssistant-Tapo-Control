@@ -2833,10 +2833,6 @@ async def _async_setup_onvif(hass, entry, entry_data, motion_sensor):
 
 async def async_stop_onvif(entry_data):
     """Cancel discovery and stop the subscription before closing its client."""
-    import json as _json
-    import time as _time
-
-    _rec = {"name": entry_data.get("name"), "t0": _time.time(), "attempts": []}
     entry_data["unloading"] = True
     if (task := entry_data.pop("onvifSetupTask", None)) and not task.done():
         task.cancel()
@@ -2852,29 +2848,15 @@ async def async_stop_onvif(entry_data):
             try:
                 async with asyncio.timeout(5):
                     await events.async_stop()
-                _rec["attempts"].append(
-                    [attempt + 1, "ok", round(_time.time() - _rec["t0"], 2)]
-                )
                 break
             except (TimeoutError, ClientError, ONVIFError, Fault, TransportError) as err:
-                _rec["attempts"].append(
-                    [attempt + 1, type(err).__name__, round(_time.time() - _rec["t0"], 2)]
-                )
                 LOGGER.debug(
                     "Error stopping the ONVIF subscription (attempt %s): %s",
                     attempt + 1,
                     type(err).__name__,
                 )
-    _rec["had_events"] = bool(events)
-    _rec["had_device"] = bool(device)
     if device:
         await device.close()
-    _rec["t1"] = _time.time()
-    try:
-        with open("/config/.tapo_onvif_stop.json", "a") as _f:
-            _f.write(_json.dumps(_rec) + "\n")
-    except Exception:
-        pass
 
 
 async def setupEvents(hass, config_entry, entry_data):
