@@ -1335,6 +1335,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                 )
 
         async def async_stop(event):
+            stop_device = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+            if stop_device is not None:
+                tasks = {
+                    task
+                    for item in [stop_device, *stop_device.get("childDevices", [])]
+                    for key in ("mediaSyncTask", "manualDownloadTask")
+                    if (task := item.get(key)) is not None and not task.done()
+                }
+                for task in tasks:
+                    task.cancel()
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
             try:
                 await async_stop_onvif(entry_data)
             finally:

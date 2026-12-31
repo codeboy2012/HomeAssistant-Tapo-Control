@@ -2843,15 +2843,20 @@ async def async_stop_onvif(entry_data):
     entry_data.update(
         events=False, eventsDevice=False, onvifManagement=False, eventsSetup=False
     )
-    try:
-        if events:
-            async with asyncio.timeout(3):
-                await events.async_stop()
-    except (TimeoutError, ClientError, ONVIFError, Fault, TransportError) as err:
-        LOGGER.debug("Error stopping the ONVIF subscription: %s", type(err).__name__)
-    finally:
-        if device:
-            await device.close()
+    if events:
+        for attempt in range(2):
+            try:
+                async with asyncio.timeout(5):
+                    await events.async_stop()
+                break
+            except (TimeoutError, ClientError, ONVIFError, Fault, TransportError) as err:
+                LOGGER.debug(
+                    "Error stopping the ONVIF subscription (attempt %s): %s",
+                    attempt + 1,
+                    type(err).__name__,
+                )
+    if device:
+        await device.close()
 
 
 async def setupEvents(hass, config_entry, entry_data):
