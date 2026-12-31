@@ -43,22 +43,9 @@ class TapoOnvifCamera(ONVIFCamera):
     async def create_subscription_service(self, port_type=None):
         if port_type != "PullPointSubscription":
             return await super().create_subscription_service(port_type)
-        if self._use_configured_pullpoint_port:
-            self._rewrite_pullpoint_port()
-        service = await super().create_subscription_service(port_type)
-        if service is not self._observed_subscription_service:
-
-            async def recreate():
-                return await self.create_subscription_service(port_type)
-
-            service.Renew = self._with_pullpoint_port_fallback(
-                service, "Renew", recreate
-            )
-            service.Unsubscribe = self._with_pullpoint_port_fallback(
-                service, "Unsubscribe", recreate
-            )
-            self._observed_subscription_service = service
-        return service
+        # Renew and Unsubscribe only work on the subscription endpoint the
+        # camera assigned (its own port). Keep that port; do not rewrite it.
+        return await super().create_subscription_service(port_type)
 
     async def create_pullpoint_service(self):
         if self._use_configured_pullpoint_port:
@@ -71,6 +58,10 @@ class TapoOnvifCamera(ONVIFCamera):
         )
 
         async def async_pull_messages(params):
+            if params and "Timeout" in params:
+                # Tapo cameras can hang an empty 60 s long poll and then stop
+                # answering the subscription. A 20 s poll returns reliably.
+                params = {**params, "Timeout": timedelta(seconds=20)}
             try:
                 response = await pull_messages(params)
             except ServerDisconnectedError:
