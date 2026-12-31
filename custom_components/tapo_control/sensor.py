@@ -1,6 +1,7 @@
 """Tapo camera sensors."""
 
 import re
+from datetime import timedelta
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorStateClass
 from homeassistant.config_entries import ConfigEntry
@@ -13,6 +14,7 @@ from homeassistant.const import (
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN, ENABLE_MEDIA_SYNC, LOGGER
@@ -34,6 +36,9 @@ async def async_setup_entry(
 
         if "camData" in entry:
             camData: dict = entry["camData"]
+            if isinstance(camData.get("raw"), dict):
+                LOGGER.debug("Adding TapoAllSettingsSensor...")
+                sensors.append(TapoAllSettingsSensor(entry, hass, config_entry))
             if "basic_info" in camData and "battery_percent" in camData["basic_info"]:
                 LOGGER.debug("Adding tapoBatterySensor...")
                 sensors.append(TapoBatterySensor(entry, hass, config_entry))
@@ -437,3 +442,115 @@ class TapoLastRebootTimeSensor(TapoSensorEntity):
             return
 
         self._attr_native_value = dt_util.utc_from_timestamp(reboot_ts)
+
+
+SETTINGS_EXCLUDED_RAW_KEYS = {
+    "getClockStatus",
+    "getConnectionType",
+    "getFirmwareUpdateStatus",
+    "getLastAlarmInfo",
+    "getSdCardStatus",
+    "getWhitelampStatus",
+}
+
+
+def _is_empty_setting(value) -> bool:
+    """Return True when a setting value holds no data."""
+    if value is False or value is None:
+        return True
+    if isinstance(value, (dict, list, str)) and len(value) == 0:
+        return True
+    return False
+
+
+def _settings_attr_name(key: str) -> str:
+    """Convert a raw API method name to a snake_case attribute name."""
+    if key.startswith("get_"):
+        key = key[4:]
+    elif key.startswith("get") and len(key) > 3 and key[3].isupper():
+        key = key[3:]
+    key = re.sub(r"(?<=[A-Z])([A-Z][a-z])", r"_\1", key)
+    key = re.sub(r"(?<=[a-z0-9])([A-Z])", r"_\1", key)
+    return key.lower()
+
+
+def _clean_setting_value(value):
+    """Unwrap single responses and drop empty results."""
+    if isinstance(value, list):
+        items = [item for item in value if not _is_empty_setting(item)]
+        if not items:
+            return None
+        return items[0] if len(items) == 1 else items
+    if _is_empty_setting(value):
+        return None
+    return value
+
+
+class TapoAllSettingsSensor(TapoSensorEntity):
+    """Tapo sensor that exposes every camera setting as attributes."""
+
+    def __init__(
+        self, entry: dict, hass: HomeAssistant, config_entry: ConfigEntry
+    ) -> None:
+        """Initialize the entity."""
+        self._osd = None
+        TapoSensorEntity.__init__(
+            self,
+            "Settings",
+            entry,
+            hass,
+            config_entry,
+            "mdi:tune-variant",
+            None,
+        )
+
+    async def async_added_to_hass(self) -> None:
+        """Start refreshing the OSD settings once the entity is added."""
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_track_time_interval(
+                self._hass, self._async_refresh_osd, timedelta(minutes=5)
+            )
+        )
+        self._hass.async_create_task(self._async_refresh_osd(None))
+
+    async def _async_refresh_osd(self, _now) -> None:
+        """Read the OSD settings from the camera."""
+        try:
+            osd = await self._hass.async_add_executor_job(self._controller.getOsd)
+        except Exception as err:
+            LOGGER.debug("Unable to read OSD settings: %s", err)
+            return
+        if osd == self._osd:
+            return
+        self._osd = osd
+        self.updateTapo(self._entry.get("camData"))
+        self.async_write_ha_state()
+
+    async def async_update(self) -> None:
+        """Update the entity."""
+        await self._coordinator.async_request_refresh()
+
+    def updateTapo(self, camData: dict | None) -> None:
+        """Update the entity."""
+        raw = camData.get("raw") if isinstance(camData, dict) else None
+        if not isinstance(raw, dict):
+            self._attr_native_value = STATE_UNAVAILABLE
+            self._attr_extra_state_attributes = {}
+            return
+
+        attributes = {}
+        for key, value in raw.items():
+            if key in SETTINGS_EXCLUDED_RAW_KEYS:
+                continue
+            cleaned = _clean_setting_value(value)
+            if cleaned is None:
+                continue
+            attributes[_settings_attr_name(key)] = cleaned
+
+        osd = getattr(self, "_osd", None)
+        if not _is_empty_setting(osd):
+            attributes["osd"] = _clean_setting_value(osd)
+
+        self._attr_extra_state_attributes = attributes
+        self._attr_native_value = len(attributes)
