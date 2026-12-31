@@ -1,0 +1,77 @@
+name: ONVIF fix 2
+on:
+  push:
+    paths:
+      - .github/workflows/onvif-fix2.yml
+permissions:
+  contents: write
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Patch and check
+        run: |
+          python3 - <<'PY'
+          """Fix Tapo ONVIF pullpoint poll timeout and keep native subscription endpoint."""
+          import pathlib
+
+          p = pathlib.Path("custom_components/tapo_control/onvif_events.py")
+          s = p.read_text()
+
+          old = """        async def async_pull_messages(params):
+                      try:
+                          response = await pull_messages(params)
+          """
+          new = """        async def async_pull_messages(params):
+                      if params and "Timeout" in params:
+                          # Tapo cameras can hang an empty 60 s long poll and then stop
+                          # answering the subscription. A 20 s poll returns reliably.
+                          params = {**params, "Timeout": timedelta(seconds=20)}
+                      try:
+                          response = await pull_messages(params)
+          """
+          assert s.count(old) == 1, "clamp"
+          s = s.replace(old, new)
+
+          old = """    async def create_subscription_service(self, port_type=None):
+                  if port_type != "PullPointSubscription":
+                      return await super().create_subscription_service(port_type)
+                  if self._use_configured_pullpoint_port:
+                      self._rewrite_pullpoint_port()
+                  service = await super().create_subscription_service(port_type)
+                  if service is not self._observed_subscription_service:
+
+                      async def recreate():
+                          return await self.create_subscription_service(port_type)
+
+                      service.Renew = self._with_pullpoint_port_fallback(
+                          service, "Renew", recreate
+                      )
+                      service.Unsubscribe = self._with_pullpoint_port_fallback(
+                          service, "Unsubscribe", recreate
+                      )
+                      self._observed_subscription_service = service
+                  return service
+          """
+          new = """    async def create_subscription_service(self, port_type=None):
+                  if port_type != "PullPointSubscription":
+                      return await super().create_subscription_service(port_type)
+                  # Renew and Unsubscribe only work on the subscription endpoint the
+                  # camera assigned (its own port). Keep that port; do not rewrite it.
+                  return await super().create_subscription_service(port_type)
+          """
+          assert s.count(old) == 1, "subsvc"
+          s = s.replace(old, new)
+
+          p.write_text(s)
+          print("patched onvif_events")
+          PY
+          python3 -m py_compile custom_components/tapo_control/onvif_events.py
+      - name: Commit and push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add custom_components/tapo_control/onvif_events.py
+          git commit -m "Shorten Tapo pullpoint poll timeout and keep subscription port"
+          git push
